@@ -1,0 +1,346 @@
+"""
+Generic sincei workflow for 10x Genomics single-cell data (scATAC-seq or scRNA-seq).
+
+Based on the sincei tutorials:
+  https://sincei.readthedocs.io/en/latest/content/tutorials/sincei_tutorial_10x.html
+  https://sincei.readthedocs.io/en/latest/content/tutorials/sincei_tutorial_10xATAC.html
+  https://sincei.readthedocs.io/en/latest/content/tutorials/sincei_tutorial_10xRNA.html
+
+All dataset paths and tool parameters live in the config file. Run with e.g.:
+
+    snakemake --configfile config/atac.yaml --cores 16
+    snakemake --configfile config/rna.yaml  --cores 16
+
+Steps (per sample unless noted):
+  scFilterBarcodes -> scFilterStats -> scCountReads -> scCountQC (describe / metrics / filter)
+  -> scCombineCounts (all samples) -> scClusterCells -> scBulkCoverage (all samples)
+
+Tool options are given in the config as {longOptionName: value} mappings and are converted
+to command-line flags by `opts()` below:
+    value true        -> --flag
+    value false/null  -> (omitted)
+    value list        -> --flag v1 --flag v2 ...
+    anything else     -> --flag value
+"""
+
+import os
+import shlex
+
+
+# --------------------------------------------------------------------------------------
+# Config handling
+# --------------------------------------------------------------------------------------
+
+def _require(key):
+    if key not in config or config[key] in (None, ""):
+        raise ValueError(f"Config is missing required key: '{key}'")
+    return config[key]
+
+TMPDIR='/tmp'
+MODALITY = _require("modality")              # e.g. "atac" / "rna"; used for cell labels
+FEATURE_LABEL = config.get("feature_label", "features")  # e.g. "peaks" / "genes"; used in filenames
+OUTDIR = _require("outdir").rstrip("/")
+SAMPLES_CFG = _require("samples")
+SAMPLES = list(SAMPLES_CFG.keys())
+BLACKLIST = config.get("blacklist")          # optional
+FEATURES = config.get("features")            # BED or GTF; required in scCountReads 'features' mode
+THREADS = int(config.get("threads", 8))
+CELLTAG = config.get("cellTag", "CB")   # BAM tag holding the cell barcode
+
+COUNT_MODE = config.get("scCountReads", {}).get("mode", "features")
+if COUNT_MODE == "features" and not FEATURES:
+    raise ValueError("scCountReads mode 'features' requires 'features' (BED/GTF path) in the config")
+
+for s, info in SAMPLES_CFG.items():
+    if not info or not info.get("bam"):
+        raise ValueError(f"Sample '{s}' needs a 'bam' entry in the config")
+
+wildcard_constraints:
+    sample="|".join(map(lambda x: x.replace(".", r"\."), SAMPLES)),
+
+
+def opts(section, exclude=()):
+    """Turn a config section {option: value} into a CLI string."""
+    params = config.get(section) or {}
+    parts = []
+    for key, val in params.items():
+        if key in exclude or val is None or val is False:
+            continue
+        flag = f"--{key}"
+        if val is True:
+            parts.append(flag)
+        elif isinstance(val, (list, tuple)):
+            for v in val:
+                parts.append(f"{flag} {shlex.quote(str(v))}")
+        else:
+            parts.append(f"{flag} {shlex.quote(str(val))}")
+    return " ".join(parts)
+
+
+def bam(wc):
+    return SAMPLES_CFG[wc.sample]["bam"]
+
+
+def whitelist_opt(wc):
+    wl = SAMPLES_CFG[wc.sample].get("whitelist") or config.get("whitelist")
+    return f"--whitelist {shlex.quote(wl)}" if wl else ""
+
+
+def whitelist_input(wc):
+    wl = SAMPLES_CFG[wc.sample].get("whitelist") or config.get("whitelist")
+    return [wl] if wl else []
+
+
+def barcodes(wc):
+    """Use user-supplied barcodes (e.g. from cellranger) if given, otherwise scFilterBarcodes output."""
+    user_bc = SAMPLES_CFG[wc.sample].get("barcodes")
+    if user_bc:
+        return user_bc
+    return f"{OUTDIR}/{MODALITY}_barcodes_{wc.sample}_filtered.txt"
+
+
+BLACKLIST_OPT = f"--blacklist {shlex.quote(BLACKLIST)}" if BLACKLIST else ""
+BLACKLIST_IN = [BLACKLIST] if BLACKLIST else []
+
+
+def count_label(sample):
+    # label given to scCountReads / scFilterStats, e.g. "atac_rep1"
+    return f"{MODALITY}_{sample}"
+
+
+def bulk_label(sample):
+    # scCombineCounts prefixes "<sample>_" to "<count_label>::<barcode>",
+    # so the sample name seen by scBulkCoverage is e.g. "rep1_atac_rep1"
+    return f"{sample}_{count_label(sample)}"
+
+
+COUNTS = f"{OUTDIR}/scCounts_{MODALITY}_{FEATURE_LABEL}"
+
+
+# --------------------------------------------------------------------------------------
+# Targets
+# --------------------------------------------------------------------------------------
+
+def final_targets():
+    t = [
+        expand(f"{OUTDIR}/scFilterStats_output_{{sample}}.tsv", sample=SAMPLES),
+        expand(f"{OUTDIR}/countqc_{MODALITY}_{FEATURE_LABEL}_{{sample}}.describe.txt", sample=SAMPLES),
+        expand(f"{OUTDIR}/countqc_{MODALITY}_{FEATURE_LABEL}_{{sample}}.cells.tsv", sample=SAMPLES),
+        f"{COUNTS}_clustered.h5ad",
+        f"{OUTDIR}/scClusterCells_UMAP.png",
+        f"{OUTDIR}/scClusterCells_UMAP.tsv",
+        f"{OUTDIR}/bigwigs",
+    ]
+    if config.get("multiqc", False):
+        t.append(f"{OUTDIR}/multiqc_report.html")
+    return t
+
+
+rule all:
+    input:
+        final_targets(),
+
+
+# --------------------------------------------------------------------------------------
+# 1. Barcode pre-filtering
+# --------------------------------------------------------------------------------------
+
+rule scFilterBarcodes:
+    input:
+        bam=bam,
+        whitelist=whitelist_input,
+    output:
+        tsv=f"{OUTDIR}/{MODALITY}_barcodes_{{sample}}.tsv",
+        plot=f"{OUTDIR}/barcode_rankplot_{MODALITY}_{{sample}}.png",
+    params:
+        whitelist=whitelist_opt,
+        extra=opts("scFilterBarcodes"),
+    threads: THREADS
+    log:
+        f"{OUTDIR}/logs/scFilterBarcodes_{{sample}}.log",
+    shell:
+        "scFilterBarcodes -p {threads} -b {input.bam} {params.whitelist} "
+        "-o {output.tsv} --cellTag {CELLTAG} {params.extra} --rankPlot {output.plot} > {log} 2>&1"
+
+
+rule select_barcodes:
+    # keep barcodes flagged as passing (column 'selected' == True), as in the tutorial's awk step
+    input:
+        f"{OUTDIR}/{MODALITY}_barcodes_{{sample}}.tsv",
+    output:
+        f"{OUTDIR}/{MODALITY}_barcodes_{{sample}}_filtered.txt",
+    shell:
+        """awk '$4 == "True" {{ print $2 }}' {input} > {output}"""
+
+
+# --------------------------------------------------------------------------------------
+# 2. QC I: read level
+# --------------------------------------------------------------------------------------
+
+rule scFilterStats:
+    input:
+        bam=bam,
+        barcodes=barcodes,
+        blacklist=BLACKLIST_IN,
+    output:
+        f"{OUTDIR}/scFilterStats_output_{{sample}}.tsv",
+    params:
+        blacklist=BLACKLIST_OPT,
+        label=lambda wc: count_label(wc.sample),
+        extra=opts("scFilterStats"),
+    threads: THREADS
+    log:
+        f"{OUTDIR}/logs/scFilterStats_{{sample}}.log",
+    shell:
+        "scFilterStats -p {threads} {params.extra} {params.blacklist} "
+        "--barcodes {input.barcodes} --cellTag {CELLTAG} --labels {params.label} "
+        "-o {output} -b {input.bam} > {log} 2>&1"
+
+
+# --------------------------------------------------------------------------------------
+# 3. Counting
+# --------------------------------------------------------------------------------------
+
+rule scCountReads:
+    input:
+        bam=bam,
+        barcodes=barcodes,
+        blacklist=BLACKLIST_IN,
+        features=[FEATURES] if COUNT_MODE == "features" else [],
+    output:
+        f"{COUNTS}_{{sample}}.h5ad",
+    params:
+        mode=COUNT_MODE,
+        bed=f"--bed {shlex.quote(FEATURES)}" if COUNT_MODE == "features" else "",
+        blacklist=BLACKLIST_OPT,
+        label=lambda wc: count_label(wc.sample),
+        extra=opts("scCountReads", exclude=("mode",)),
+    threads: THREADS
+    log:
+        f"{OUTDIR}/logs/scCountReads_{{sample}}.log",
+    shell:
+        "scCountReads {params.mode} -p {threads} {params.bed} {params.extra} {params.blacklist} "
+        "--barcodes {input.barcodes} --cellTag {CELLTAG} "
+        "-o {output} --labels {params.label} -b {input.bam} > {log} 2>&1"
+
+
+# --------------------------------------------------------------------------------------
+# 4. QC II: count level
+# --------------------------------------------------------------------------------------
+
+rule scCountQC_describe:
+    input:
+        f"{COUNTS}_{{sample}}.h5ad",
+    output:
+        f"{OUTDIR}/countqc_{MODALITY}_{FEATURE_LABEL}_{{sample}}.describe.txt",
+    log:
+        f"{OUTDIR}/logs/scCountQC_describe_{{sample}}.log",
+    shell:
+        "scCountQC -i {input} --describe > {output} 2> {log}"
+
+
+rule scCountQC_metrics:
+    input:
+        f"{COUNTS}_{{sample}}.h5ad",
+    output:
+        cells=f"{OUTDIR}/countqc_{MODALITY}_{FEATURE_LABEL}_{{sample}}.cells.tsv",
+        regions=f"{OUTDIR}/countqc_{MODALITY}_{FEATURE_LABEL}_{{sample}}.regions.tsv",
+    params:
+        prefix=f"{OUTDIR}/countqc_{MODALITY}_{FEATURE_LABEL}_{{sample}}",
+    log:
+        f"{OUTDIR}/logs/scCountQC_metrics_{{sample}}.log",
+    shell:
+        "scCountQC -i {input} -om {params.prefix} > {log} 2>&1"
+
+
+rule scCountQC_filter:
+    input:
+        f"{COUNTS}_{{sample}}.h5ad",
+    output: f"{COUNTS}_filtered_{{sample}}.h5ad"
+    params:
+        extra=opts("scCountQC"),
+    log:
+        f"{OUTDIR}/logs/scCountQC_filter_{{sample}}.log",
+    shell:
+        "scCountQC -i {input} -o {output} {params.extra} > {log} 2>&1"
+
+
+# --------------------------------------------------------------------------------------
+# 5. Combine samples
+# --------------------------------------------------------------------------------------
+
+rule scCombineCounts:
+    input:
+        expand(f"{COUNTS}_filtered_{{sample}}.h5ad", sample=SAMPLES),
+    output:
+        f"{COUNTS}_filtered.merged.h5ad",
+    params:
+        labels=" ".join(SAMPLES),
+        extra=opts("scCombineCounts"),
+    log:
+        f"{OUTDIR}/logs/scCombineCounts.log",
+    shell:
+        "scCombineCounts -i {input} -o {output} {params.extra} --labels {params.labels} > {log} 2>&1"
+
+
+# --------------------------------------------------------------------------------------
+# 6. Dimensionality reduction + clustering
+# --------------------------------------------------------------------------------------
+
+rule scClusterCells:
+    input:
+        f"{COUNTS}_filtered.merged.h5ad",
+    output:
+        h5ad=f"{COUNTS}_clustered.h5ad",
+        plot=f"{OUTDIR}/scClusterCells_UMAP.png",
+        tsv=f"{OUTDIR}/scClusterCells_UMAP.tsv",  # written alongside the plot by scClusterCells
+    params:
+        extra=opts("scClusterCells"),
+    threads: THREADS
+    log:
+        f"{OUTDIR}/logs/scClusterCells.log",
+    shell:
+        "scClusterCells -i {input} {params.extra} -op {output.plot} -o {output.h5ad} > {log} 2>&1"
+
+
+# --------------------------------------------------------------------------------------
+# 7. Pseudo-bulk coverage per cluster
+# --------------------------------------------------------------------------------------
+
+rule scBulkCoverage:
+    input:
+        bams=[SAMPLES_CFG[s]["bam"] for s in SAMPLES],
+        groups=f"{OUTDIR}/scClusterCells_UMAP.tsv",
+    output:
+        # one <prefix>_<cluster>.bw per cluster; number of clusters known only at runtime
+        directory(f"{OUTDIR}/bigwigs"),
+    params:
+        labels=" ".join(bulk_label(s) for s in SAMPLES),
+        prefix=f"{OUTDIR}/bigwigs/{config.get('bigwig_prefix', 'sincei_cluster')}",
+        extra=opts("scBulkCoverage"),
+    threads: THREADS
+    resources:
+        tmpdir=TMPDIR
+    log:
+        f"{OUTDIR}/logs/scBulkCoverage.log",
+    shell:
+        "mkdir -p {output} && "
+        "scBulkCoverage -p {threads} --cellTag {CELLTAG} {params.extra} "
+        "-b {input.bams} --labels {params.labels} "
+        "-i {input.groups} -o {params.prefix} > {log} 2>&1"
+
+
+# --------------------------------------------------------------------------------------
+# Optional: MultiQC report over the QC tables
+# --------------------------------------------------------------------------------------
+
+rule multiqc:
+    input:
+        expand(f"{OUTDIR}/scFilterStats_output_{{sample}}.tsv", sample=SAMPLES),
+        expand(f"{OUTDIR}/countqc_{MODALITY}_{FEATURE_LABEL}_{{sample}}.cells.tsv", sample=SAMPLES)
+    output:
+        f"{OUTDIR}/multiqc_report.html",
+    log:
+        f"{OUTDIR}/logs/multiqc.log",
+    shell:
+        "multiqc -f -o {OUTDIR} {OUTDIR} > {log} 2>&1"

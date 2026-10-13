@@ -1,0 +1,74 @@
+# sincei workflow config: 10x Genomics scATAC-seq
+# Parameters taken from:
+#   https://sincei.readthedocs.io/en/latest/content/tutorials/sincei_tutorial_10x.html      (scFilterBarcodes)
+#   https://sincei.readthedocs.io/en/latest/content/tutorials/sincei_tutorial_10xATAC.html  (all other steps)
+#
+# Run:  snakemake --configfile config/atac.yaml --cores 16
+
+# ---------------------------------------------------------------- dataset / paths
+modality: atac              # used for cell labels (e.g. "atac_rep1") and filenames
+feature_label: peaks        # used in filenames, e.g. scCounts_atac_peaks_rep1.h5ad
+outdir: sincei_output/atac
+threads: 8
+cellTag: CB
+
+samples:                    # sample names become labels in scCombineCounts (rep1, rep2, ...)
+  rep1:
+    bam: /path/to/cellranger_output_rep1/outs/atac_possorted_bam.bam
+    whitelist: /path/to/737K-arc-v1.txt        # optional: barcode whitelist for scFilterBarcodes (-w)
+    barcodes: /path/to/cellranger_output_rep1/outs/filtered_barcodes.txt          # optional: pre-filtered barcodes (e.g. from cellranger); skips scFilterBarcodes
+  rep2:
+    bam: /path/to/cellranger_output_rep2/outs/atac_possorted_bam.bam
+    whitelist: /path/to/737K-arc-v1.txt
+    barcodes: /path/to/cellranger_output_rep2/outs/filtered_barcodes.txt
+
+blacklist: /path/to/blacklist.bed   # uncompressed BED (Boyle-Lab ENCODE blacklist)
+features: /path/to/atac_peaks_merged.bed   # union of peaks across replicates
+
+# ---------------------------------------------------------------- tool parameters
+# Long option name -> value. true = bare flag, list = flag repeated.
+# -p, -b, -o, --barcodes, --labels, --cellTag, --blacklist and --BED are set by the Snakefile.
+
+scFilterBarcodes:
+  minCount: 100
+  minMappingQuality: 10
+
+scFilterStats:
+  GCcontentFilter: "0.2,0.8"
+  minMappingQuality: 10
+  samFlagInclude: 64
+  samFlagExclude: [256, 2048]
+
+scCountReads:
+  mode: features            # scCountReads subcommand (features | bins)
+  region: chr1              # see note above; null for the whole genome
+  minMappingQuality: 10
+  samFlagInclude: 64
+  samFlagExclude: 2048
+  extendReads: true
+
+scCountQC:
+  filterRegionArgs: "n_cells_by_counts: 100, 5500"
+  filterCellArgs: "n_genes_by_counts: 200, 5000"
+
+scCombineCounts:
+  method: multi-sample
+
+scClusterCells:
+  method: LSA
+  nPrinComps: 30
+  clusterResolution: 1
+
+scBulkCoverage:
+  normalizeUsing: CPM
+  binSize: 1000
+  minMappingQuality: 10
+  samFlagInclude: 64
+  samFlagExclude: 2048
+  duplicateFilter: start_end_bc
+  extendReads: true
+  atac: true
+
+bigwig_prefix: sincei_cluster   # bigwigs: <outdir>/bigwigs/sincei_cluster_<cluster>.bw
+
+multiqc: true              # set true to build a MultiQC report from the QC tables

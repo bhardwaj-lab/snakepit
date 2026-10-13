@@ -1,0 +1,67 @@
+# sincei workflow config: 10x Genomics scRNA-seq (gene expression)
+# Parameters taken from:
+#   https://sincei.readthedocs.io/en/latest/content/tutorials/sincei_tutorial_10x.html     (scFilterBarcodes)
+#   https://sincei.readthedocs.io/en/latest/content/tutorials/sincei_tutorial_10xRNA.html  (all other steps)
+#
+# Run:  snakemake --configfile config/rna.yaml --cores 16
+
+# ---------------------------------------------------------------- dataset / paths
+modality: rna               # used for cell labels (e.g. "rna_rep1") and filenames
+feature_label: genes        # used in filenames, e.g. scCounts_rna_genes_rep1.h5ad
+outdir: sincei_output/rna
+threads: 8
+cellTag: CB
+
+samples:
+  rep1:
+    bam: /path/to/cellranger_output_rep1/outs/gex_possorted_bam.bam
+    whitelist: /path/to/737K-arc-v1.txt          # optional: barcode whitelist for scFilterBarcodes (-w)
+    barcodes: /path/to/cellranger_output_rep1/outs/filtered_barcodes.txt          # optional: pre-filtered barcodes (e.g. from cellranger); skips scFilterBarcodes
+  rep2:
+    bam: /path/to/cellranger_output_rep2/outs/gex_possorted_bam.bam
+    whitelist: /path/to/737K-arc-v1.txt
+    barcodes: /path/to/cellranger_output_rep2/outs/filtered_barcodes.txt
+
+blacklist: /path/to/blacklist.bed   # uncompressed BED
+features: /path/to/genes.gtf         # gene annotation GTF (passed to scCountReads --BED)
+
+# ---------------------------------------------------------------- tool parameters
+# Long option name -> value. true = bare flag, list = flag repeated.
+# -p, -b, -o, --barcodes, --labels, --cellTag, --blacklist and --BED are set by the Snakefile.
+
+scFilterBarcodes:
+  minCount: 100
+  minMappingQuality: 10
+
+scFilterStats:
+  GCcontentFilter: "0.2,0.8"
+  minMappingQuality: 10
+  samFlagExclude: [256, 2048]
+
+scCountReads:
+  mode: features
+  minMappingQuality: 10
+  samFlagExclude: [256, 2048]
+  umiTag: UB
+
+scCountQC:
+  filterRegionArgs: "n_cells_by_counts: 100, 1500"
+  filterCellArgs: "n_genes_by_counts: 500, 15000"
+
+scCombineCounts:
+  method: multi-sample
+
+scClusterCells:
+  method: glmPCA
+  glmPCAfamily: poisson
+  clusterResolution: 0.8
+
+scBulkCoverage:
+  normalizeUsing: CPM
+  binSize: 100
+  minMappingQuality: 10
+  samFlagExclude: 2048
+
+bigwig_prefix: sincei_cluster
+
+multiqc: true
