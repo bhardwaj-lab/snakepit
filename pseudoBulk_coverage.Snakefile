@@ -25,7 +25,7 @@ def getClusters(tsv):
     clusters = set(x for x in cluster_dict.values())
     return(list(clusters))
 
-clusters = getClusters(clusters_tsv[0])
+clusters = getClusters(clusters_tsv)
 
 rule all:
     input: expand("clusters_split/{sample}_{cluster}.bam", sample = samples, cluster = clusters),
