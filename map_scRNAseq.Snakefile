@@ -169,7 +169,7 @@ rule dedupBAMunique:
         bam="STARsolo/{sample}.uniqueReads.bam",
         qc="QC/umi_dedup/{sample}_per_umi_per_position.tsv"
     params:
-        sample = "{sample}",
+        sample = "QC/umi_dedup/{sample}",
         tempdir= tempDir
     log: "logs/filterBAM.{sample}.log"
     threads: 1
@@ -179,7 +179,7 @@ rule dedupBAMunique:
         """
         umi_tools dedup --per-cell --cell-tag CB --umi-tag UB --extract-umi-method tag \
         --method unique --spliced-is-unique \
-        --output-stats=QC/umi_dedup/{params.sample} \
+        --output-stats={params.sample} \
         --temp-dir {params.tempdir} -L {log} -i -I {input} > {output.bam}
         """
 
