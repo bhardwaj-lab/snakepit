@@ -1,9 +1,9 @@
 # @author: Vivek Bhardwaj (@vivekbhr)
 # @desc: Snakemake workflow for creating pseudo-bulk coverage bigwigs from bam files and a tsv file with cell->group information
-#
+# @desc: use conda-env "chicflow"
 # Usage: snakemake --use-conda --profile /hpc/uu_bhardwaj/group/vbhardwaj/programs/scChICflow/profiles/cluster -j 20 \
 # -s pseudoBulk_coverage.Snakefile --cores 20 --jobs 4 --config [config params]
-## needs: deeptools, samtools
+## needs: deeptools, samtools, r-histonehmm
 # groups tsv (config['groups']): ONE three-column, tab-separated file for all samples
 # A header line (sample  barcode  group) is allowed.
 import csv
@@ -16,6 +16,7 @@ infolder = config['bamfolder']
 groups_tsv = config['groups']
 outfolder = config['outfolder']
 bctag = config['barcodetag']
+genome_idx=config['genomeidx']#'/hpc/uu_bhardwaj/references/mm39_gencode35/genome_fasta/genome.fa.fai'
 
 if 'deeptoolsArgs' in config.keys():
     deeptoolsArgs = config['deeptoolsArgs']
@@ -56,6 +57,29 @@ def parse_groups(tsv, samples):
               file=sys.stderr)
     return sample_groups
 
+# histoneHMM formatting
+def format_HMM_output(infile,outfile):
+    f=open(infile)
+    header=''
+    body=[]
+    for idx, line in enumerate(f):
+        if idx==0:
+            header=line
+        if idx>0:
+            cols = line.split("\t")
+            cols1_3=cols[1:3]
+            cols1_3_new=['{0:n}'.format(int(float(x))) for x in cols1_3]
+            cols_new=cols
+            cols_new[1:3]=cols1_3_new
+            j='\t'.join(cols)
+            body.append(j)
+    f.close()
+    with open(outfile, 'w') as f:
+        f.write("%s" % header)
+    with open(outfile, 'a') as f:
+        for item in body:
+            f.write("%s" % item)
+
 
 sample_groups = parse_groups(groups_tsv, samples)
 missing = [s for s in samples if s not in sample_groups]
@@ -71,9 +95,13 @@ group_samples = {g: [s for s in samples if g in sample_groups[s]] for g in group
 #print("groups:", groups)
 
 rule all:
-    input: expand(os.path.join(outfolder, "{group}.bam"), group = groups),
-           expand(os.path.join(outfolder, "{group}.bam.bai"), group = groups),
-           expand(os.path.join(outfolder, "{group}.bw"), group = groups)
+    input:
+        fileList = [
+        expand(os.path.join(outfolder, "bam", "{group}.bam"), group = groups),
+        expand(os.path.join(outfolder, "bam", "{group}.bam.bai"), group = groups),
+        expand(os.path.join(outfolder, "bigwig", "{group}.bw"), group = groups),
+        expand(os.path.join(outfolder, "histoneHMM", "{group}.histoneHMM-regions.gff.gz"), group = groups)
+        ]
 
 ## write the per-sample barcode -> group file expected by splitbam
 rule barcodeFile:
@@ -122,23 +150,23 @@ rule mergeBam:
     input:
         lambda wc: expand("groups_split/{sample}/{group}.bam",
                           sample = group_samples[wc.group], group = wc.group)
-    output: os.path.join(outfolder, "{group}.bam")
+    output: os.path.join(outfolder, "bam", "{group}.bam")
     threads: 10
     shell:
         "samtools merge -f -@ {threads} {output} {input}"
 
 rule idx_mergeBam:
-    input: os.path.join(outfolder, "{group}.bam")
-    output: os.path.join(outfolder, "{group}.bam.bai")
+    input: os.path.join(outfolder, "bam", "{group}.bam")
+    output: os.path.join(outfolder, "bam", "{group}.bam.bai")
     threads: 1
     shell:
         "samtools index {input}"
 
 rule bamcov_mergeBam:
     input:
-        bam = os.path.join(outfolder, "{group}.bam"),
-        bai = os.path.join(outfolder, "{group}.bam.bai")
-    output: os.path.join(outfolder, "{group}.bw")
+        bam = os.path.join(outfolder, "bam",  "{group}.bam"),
+        bai = os.path.join(outfolder, "bam", "{group}.bam.bai")
+    output: os.path.join(outfolder, "bigwig", "{group}.bw")
     params:
         args = deeptoolsArgs
     threads: 20
@@ -146,3 +174,58 @@ rule bamcov_mergeBam:
     shell:
         "bamCoverage -p {threads} --skipNAs "
         "{params.args} -b {input.bam} -o {output} > {log} 2>&1"
+
+
+# -b 750 -P 0.1
+rule histoneHMM:
+    input:
+        bam = os.path.join(outfolder, "bam", "{group}.bam"),
+        bai = os.path.join(outfolder, "bam", "{group}.bam.bai")
+    output:
+        regions = temp(os.path.join(outfolder, "histoneHMM", "{group}.histoneHMM-regions.gff")),
+        post = temp(os.path.join(outfolder, "histoneHMM", "{group}.histoneHMM-em-posterior.txt")),
+        txt = temp(os.path.join(outfolder, "histoneHMM", "{group}.histoneHMM.txt"))
+    params:
+        prefix = os.path.join(outfolder, "histoneHMM", "{group}.histoneHMM"),
+        genome_index = genome_idx,
+        binsize = 750,
+        pos_prob = 0.1
+    resources:
+        mem_mb = 20000
+    shell: """
+        RHOME=`R RHOME`
+        $RHOME/library/histoneHMM/bin/histoneHMM_call_regions.R \
+        -b {params.binsize} -c {params.genome_index} -o {params.prefix} -P {params.pos_prob} {input}
+        """
+
+rule format_HMM_output:
+    input:
+        post = os.path.join(outfolder, "histoneHMM", "{group}.histoneHMM-em-posterior.txt"),
+        txt = os.path.join(outfolder, "histoneHMM", "{group}.histoneHMM.txt")
+    output:
+        post = temp(os.path.join(outfolder, "histoneHMM", "{group}.histoneHMM-em-posterior_formatted.txt")),
+        txt = temp(os.path.join(outfolder, "histoneHMM", "{group}.histoneHMM_formatted.txt"))
+    run:
+        format_HMM_output(input.post,output.post)
+        format_HMM_output(input.txt,output.txt)
+
+
+### compress and index GFF result file from histoneHMM for usage with IGV ######
+### compress txt result files to save space ####################################
+rule histoneHMM_out_gz:
+    input:
+        gff = os.path.join(outfolder, "histoneHMM", "{group}.histoneHMM-regions.gff"),
+        post = os.path.join(outfolder, "histoneHMM", "{group}.histoneHMM-em-posterior_formatted.txt"),
+        txt = os.path.join(outfolder, "histoneHMM", "{group}.histoneHMM_formatted.txt")
+    output:
+        gff = os.path.join(outfolder, "histoneHMM", "{group}.histoneHMM-regions.gff.gz"),
+        # touch output files as their modification date must more recent than
+        # the modification date of the input files
+        post = touch(os.path.join(outfolder, "histoneHMM", "{group}.histoneHMM-em-posterior.txt.gz")),
+        txt = touch(os.path.join(outfolder, "histoneHMM", "{group}.histoneHMM.txt.gz"))
+    threads: 2
+    shell: """
+        grep -v ^\"#\" {input.gff} | sort -k1,1 -k4,4n | bgzip > {output.gff}
+        gzip {input.post}
+        gzip {input.txt}
+        """
